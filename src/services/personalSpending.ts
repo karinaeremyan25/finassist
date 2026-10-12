@@ -59,12 +59,12 @@ function labelFor(descr: string | null): string {
 
 interface Row { occurred_at: string; amount: bigint; description: string | null }
 
-async function fetchCardRows(days: number): Promise<Row[]> {
+async function fetchCardRows(days: number, flow: 'expense' | 'income' = 'expense'): Promise<Row[]> {
   return await sql<Row[]>`
     SELECT occurred_at::text AS occurred_at, amount_rub AS amount, description
     FROM transactions
     WHERE deleted_at IS NULL
-      AND flow_type = 'expense'
+      AND flow_type = ${flow}
       AND description ~ ${CARD}
       AND occurred_at >= NOW() - make_interval(days => ${days})
     ORDER BY occurred_at DESC
@@ -85,13 +85,16 @@ function periodLabel(days: number): string {
 
 interface PeriodSummary { total: bigint; byCat: Map<string, bigint>; count: number }
 
-function summarize(rows: Row[], days: number): PeriodSummary {
+/** Сводка за окно [сегодня − days; сегодня − skipDays). */
+function summarize(rows: Row[], days: number, skipDays = 0): PeriodSummary {
   const cutoff = Date.now() - days * 86400 * 1000;
+  const upper = Date.now() - skipDays * 86400 * 1000;
   const byCat = new Map<string, bigint>();
   let total = 0n;
   let count = 0;
   for (const r of rows) {
-    if (new Date(r.occurred_at).getTime() < cutoff) continue;
+    const t = new Date(r.occurred_at).getTime();
+    if (t < cutoff || t >= upper) continue;
     const label = labelFor(r.description);
     byCat.set(label, (byCat.get(label) ?? 0n) + r.amount);
     total += r.amount;
@@ -113,6 +116,88 @@ function renderPeriod(title: string, label: string, s: PeriodSummary): string {
   return lines.join('\n');
 }
 
+function inWindow(r: Row, days: number, skipDays = 0): boolean {
+  const t = new Date(r.occurred_at).getTime();
+  return t >= Date.now() - days * 86400 * 1000 && t < Date.now() - skipDays * 86400 * 1000;
+}
+
+/** «+68 000 ₽ (+46%)» */
+function delta(cur: bigint, prev: bigint): string {
+  const d = cur - prev;
+  const sign = d >= 0n ? '+' : '−';
+  const abs = d >= 0n ? d : -d;
+  const pctStr = prev > 0n ? ` (${sign}${Math.round((Number(abs) / Number(prev)) * 100)}%)` : '';
+  return `${sign}${fmt(abs)}${pctStr}`;
+}
+
+/**
+ * Анализ: последние 30 дней против предыдущих 30 — реальный ли рост и за счёт чего.
+ * Проверки «реально ли»: не-покупки (переводы/снятия — это не траты по карте),
+ * возвраты на карту (уменьшают реальные траты), возможные дубли, разовые крупные покупки.
+ */
+function renderAnalysis(rows: Row[], refunds: Row[], cur: PeriodSummary, prev: PeriodSummary): string {
+  const lines = [`<b>📈 Почему изменились траты</b> (30 дней против предыдущих 30)`];
+  lines.push(`Было ${fmt(prev.total)} (${prev.count} оп.) → стало ${fmt(cur.total)} (${cur.count} оп.): <b>${delta(cur.total, prev.total)}</b>`);
+
+  // За счёт чего: изменения по категориям/мерчантам, по модулю разницы.
+  const labels = new Set([...cur.byCat.keys(), ...prev.byCat.keys()]);
+  const diffs = [...labels]
+    .map((l) => ({ l, c: cur.byCat.get(l) ?? 0n, p: prev.byCat.get(l) ?? 0n }))
+    .map((x) => ({ ...x, d: x.c - x.p }))
+    .filter((x) => x.d !== 0n)
+    .sort((a, b) => ((a.d < 0n ? -a.d : a.d) < (b.d < 0n ? -b.d : b.d) ? 1 : -1));
+  const growth = diffs.filter((x) => x.d > 0n).slice(0, 6);
+  const drop = diffs.filter((x) => x.d < 0n).slice(0, 3);
+  if (growth.length > 0) {
+    lines.push(``, `<b>Выросло:</b>`);
+    for (const x of growth) lines.push(`  • ${x.l}: ${fmt(x.p)} → ${fmt(x.c)} (${delta(x.c, x.p)})`);
+  }
+  if (drop.length > 0) {
+    lines.push(`<b>Снизилось:</b>`);
+    for (const x of drop) lines.push(`  • ${x.l}: ${fmt(x.p)} → ${fmt(x.c)} (${delta(x.c, x.p)})`);
+  }
+
+  const curRows = rows.filter((r) => inWindow(r, 30));
+  // Разовые крупные покупки — часто они и дают «рост».
+  const big = [...curRows].sort((a, b) => (a.amount < b.amount ? 1 : -1)).slice(0, 5);
+  if (big.length > 0) {
+    const bigSum = big.reduce((s2, r) => s2 + r.amount, 0n);
+    lines.push(``, `<b>5 самых крупных за 30 дней</b> (вместе ${fmt(bigSum)}):`);
+    for (const r of big) lines.push(`  • ${r.occurred_at.slice(8, 10)}.${r.occurred_at.slice(5, 7)} ${labelFor(r.description)} — ${fmt(r.amount)}`);
+  }
+
+  // Проверка «реально ли»
+  const checks: string[] = [];
+  const notPurchase = curRows.filter((r) => !/покупк|оплат/i.test(r.description ?? ''));
+  if (notPurchase.length > 0) {
+    const sum = notPurchase.reduce((s2, r) => s2 + r.amount, 0n);
+    checks.push(`⚠️ Не покупки (переводы/снятия/прочее) — ${notPurchase.length} оп. на ${fmt(sum)}: возможно, это не траты`);
+    for (const r of notPurchase.slice(0, 3)) checks.push(`     ${fmt(r.amount)} — ${(r.description ?? '').slice(0, 60)}`);
+  }
+  const refundCur = refunds.filter((r) => inWindow(r, 30)).reduce((s2, r) => s2 + r.amount, 0n);
+  const refundPrev = refunds.filter((r) => inWindow(r, 60, 30)).reduce((s2, r) => s2 + r.amount, 0n);
+  if (refundCur > 0n || refundPrev > 0n) {
+    checks.push(`↩️ Возвраты на карту: сейчас ${fmt(refundCur)}, раньше ${fmt(refundPrev)} — за вычетом возвратов: ${fmt(prev.total - refundPrev)} → ${fmt(cur.total - refundCur)}`);
+  }
+  const seen = new Map<string, number>();
+  for (const r of curRows) {
+    const k = `${r.occurred_at.slice(0, 10)}|${r.amount}|${merchantName(r.description)}`;
+    seen.set(k, (seen.get(k) ?? 0) + 1);
+  }
+  const dups = [...seen.entries()].filter(([, n]) => n > 1);
+  if (dups.length > 0) {
+    checks.push(`🔁 Одинаковые операции в один день (проверь, не дубли ли): ${dups.length}`);
+    for (const [k, n] of dups.slice(0, 3)) {
+      const [day, amt, m] = k.split('|');
+      checks.push(`     ${day} ${m} — ${fmt(BigInt(amt ?? '0'))} × ${n}`);
+    }
+  }
+  lines.push(``, `<b>Реально ли:</b>`);
+  if (checks.length === 0) lines.push(`  ✅ Дублей, возвратов и переводов нет — рост настоящий, это покупки.`);
+  else lines.push(...checks.map((c) => `  ${c}`));
+  return lines.join('\n');
+}
+
 export interface PersonalReport {
   text: string;
   week: PeriodSummary;
@@ -123,10 +208,12 @@ export interface PersonalReport {
 
 /** Собирает отчёт по личным тратам (карта …7820) за 3 периода. */
 export async function buildPersonalReport(): Promise<PersonalReport> {
-  const rows = await fetchCardRows(31);
+  const rows = await fetchCardRows(61);
+  const refunds = await fetchCardRows(61, 'income');
   const week = summarize(rows, 7);
   const twoWeeks = summarize(rows, 14);
   const month = summarize(rows, 30);
+  const prevMonth = summarize(rows, 60, 30);
 
   const text = [
     `💳 <b>Личные траты — карта …7820</b>`,
@@ -136,6 +223,8 @@ export async function buildPersonalReport(): Promise<PersonalReport> {
     renderPeriod('За 2 недели', periodLabel(14), twoWeeks),
     ``,
     renderPeriod('За месяц', periodLabel(30), month),
+    ``,
+    renderAnalysis(rows, refunds, month, prevMonth),
   ].join('\n');
 
   // Для диагностики: нераспознанные мерчанты, чтобы донастроить категории.
