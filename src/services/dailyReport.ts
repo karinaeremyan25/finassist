@@ -274,6 +274,40 @@ export async function buildDailyReportText(): Promise<string> {
   return lines.join('\n');
 }
 
+/**
+ * Итоги месяца по юрлицам (рубли) — та же логика, что P&L «сводная» и отчёт:
+ * доход без займов, расход без личного; доход по категориям; Целитель отдельно.
+ * Только чтение. Для ручного запроса через /api/cron/daily-report?pnl=YYYY-MM.
+ */
+export async function monthSummary(ym: string): Promise<Record<string, unknown>> {
+  if (!/^\d{4}-\d{2}$/.test(ym)) throw new Error('ym must be YYYY-MM');
+  const [y, m] = ym.split('-').map(Number) as [number, number];
+  const from = `${ym}-01`;
+  const to = m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`;
+  const rub = (k: bigint): number => Number(k) / 100;
+  const out: Record<string, unknown> = { from, to };
+  for (const code of ['IP', 'OOO'] as const) {
+    const a = await pnlActuals(from, to, code);
+    const byCat = await sql<{ name: string | null; total: bigint; n: number }[]>`
+      SELECT c.display_name AS name, SUM(t.amount_rub)::bigint AS total, COUNT(*)::int AS n
+      FROM transactions t LEFT JOIN categories c ON c.id = t.category_id
+      WHERE t.deleted_at IS NULL AND t.flow_type = 'income'
+        AND t.pnl_category IS DISTINCT FROM 'loan'
+        AND t.occurred_at >= ${from}::date AND t.occurred_at < ${to}::date
+        AND t.entity_id = (SELECT id FROM entities WHERE code = ${code})
+      GROUP BY c.display_name ORDER BY 2 DESC
+    `;
+    out[code] = {
+      income: rub(a.income),
+      expense: rub(a.expense),
+      incomeByCategory: byCat.map((r) => ({ name: r.name, total: rub(r.total), n: r.n })),
+    };
+  }
+  const healer = await fetchHealerPayments(to);
+  out.healerOOO = rub(healerSum(healer, from, to));
+  return out;
+}
+
 export interface DailyReportResult {
   sent: boolean;
   skipped?: boolean;

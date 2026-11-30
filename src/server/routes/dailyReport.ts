@@ -13,7 +13,7 @@
 
 import { createHash } from 'node:crypto';
 import { config } from '../../config.js';
-import { buildDailyReportText, sendDailyReport } from '../../services/dailyReport.js';
+import { buildDailyReportText, monthSummary, sendDailyReport } from '../../services/dailyReport.js';
 import { childLogger } from '../../utils/logger.js';
 import type { ApiHandler, ApiResponse } from '../http.js';
 
@@ -39,6 +39,10 @@ export const dailyReportHandler: ApiHandler = async (req): Promise<ApiResponse> 
 
   try {
     // ?preview=1 — вернуть текст без отправки; ?force=1 — отправить вне слота (без дедупа).
+    const pnlMonth = req.query['pnl'];
+    if (typeof pnlMonth === 'string' && pnlMonth.length > 0) {
+      return { status: 200, body: { ok: true, ...(await monthSummary(pnlMonth)) } };
+    }
     if (req.query['preview'] === '1') {
       return { status: 200, body: { ok: true, text: await buildDailyReportText() } };
     }
