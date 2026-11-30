@@ -53,7 +53,8 @@ export const dailyReportHandler: ApiHandler = async (req): Promise<ApiResponse> 
     );
     return { status: 200, body: { ok: true, ...result } };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const cause = err instanceof Error && err.cause instanceof Error ? `: ${err.cause.message}` : '';
+    const message = (err instanceof Error ? err.message : String(err)) + cause;
     log.error({ handler: 'daily_report', error: message }, 'daily_report_error');
     return { status: 200, body: { ok: false, error: message } };
   }
