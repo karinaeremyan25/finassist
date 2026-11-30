@@ -8,7 +8,7 @@
  * эквайринга Точки (/acquiring/v1.0/payments), поэтому берём его оттуда.
  */
 import { z } from 'zod';
-import { Agent } from 'undici';
+import { Agent, fetch as undiciFetch } from 'undici';
 import { config } from '../../config.js';
 import { toKopecks } from '../../utils/money.js';
 import { TOCHKA_CA } from './tochkaCa.js';
@@ -57,11 +57,12 @@ export async function fetchHealerPayments(toDate: string): Promise<HealerPayment
     const url =
       `https://enter.tochka.com/uapi/acquiring/v1.0/payments?customerCode=${OOO_CUSTOMER_CODE}` +
       `&fromDate=${HEALER_FROM}&toDate=${toDate}&perPage=1000&page=${page}`;
-    const res = await fetch(url, {
+    // fetch из того же undici, что и Agent (глобальный fetch Node 24 с ним несовместим).
+    const res = await undiciFetch(url, {
       headers: { Authorization: `Bearer ${token}` },
       dispatcher,
       signal: AbortSignal.timeout(25_000),
-    } as unknown as RequestInit);
+    });
     if (!res.ok) throw new Error(`Tochka acquiring payments → HTTP ${res.status}`);
     const data = PaymentsSchema.parse(await res.json());
 

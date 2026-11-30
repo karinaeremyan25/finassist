@@ -26,7 +26,7 @@ import { childLogger } from '../../utils/logger.js';
 import { toKopecks } from '../../utils/money.js';
 import { classifyTransactions, type TxToClassify } from '../transactionClassifier.js';
 import { fetchAndStoreFxRates } from '../cbr.js';
-import { Agent } from 'undici';
+import { Agent, fetch as undiciFetch } from 'undici';
 import { TOCHKA_CA } from './tochkaCa.js';
 
 const log = childLogger({ handler: 'tochkaSync' });
@@ -43,8 +43,10 @@ const tochkaDispatcher = new Agent({ connect: { ca: TOCHKA_CA } });
 
 /** fetch к Точке через dispatcher с российским CA. */
 type FetchWithDispatcher = RequestInit & { dispatcher?: unknown };
+// fetch берём из ТОГО ЖЕ undici, что и Agent: глобальный fetch Node 24 (Vercel)
+// несовместим с dispatcher из undici 5 → «fetch failed: invalid onError method».
 function tochkaFetch(url: string, init: FetchWithDispatcher): Promise<Response> {
-  return fetch(url, { ...init, dispatcher: tochkaDispatcher } as unknown as RequestInit);
+  return undiciFetch(url, { ...init, dispatcher: tochkaDispatcher } as unknown as Parameters<typeof undiciFetch>[1]) as unknown as Promise<Response>;
 }
 const MY_INN = '231149826704';
 
